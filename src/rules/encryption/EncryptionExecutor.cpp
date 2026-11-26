@@ -378,7 +378,14 @@ std::unique_ptr<SerdeValue> EncryptionExecutorTransform::transform(
         case Mode::Write: {
             auto plaintext = toBytes(field_type, field_value);
             if (!plaintext) {
-                throw SerdeError("unsupported field type");
+                // A field that accepts any value has nothing to encrypt when it holds null.
+                if (field_type == FieldType::Any &&
+                    field_value.getFormat() == SerdeFormat::Json &&
+                    field_value.asJson().is_null()) {
+                    return field_value.clone();
+                }
+                throw SerdeError("Type '" + fieldTypeToString(field_type) +
+                                 "' not supported for encryption");
             }
 
             std::optional<int32_t> version;

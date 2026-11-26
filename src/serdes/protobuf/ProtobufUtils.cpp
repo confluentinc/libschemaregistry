@@ -108,6 +108,27 @@ bool isCelLeafMessage(const google::protobuf::Descriptor* desc) {
     return name == kCelDecimalTypeName || name == kCelTimestampTypeName;
 }
 
+namespace {
+
+// Whether the message is a confluent.type.Variant in a field the rule names by tag. A rule
+// with no tags still walks into it, as before.
+bool isTaggedVariant(RuleContext& ctx, const google::protobuf::Descriptor* desc) {
+    if (desc == nullptr || desc->full_name() != "confluent.type.Variant") {
+        return false;
+    }
+    auto field_ctx = ctx.currentField();
+    auto rule_tags = ctx.getRule().getTags();
+    if (!field_ctx.has_value() || !rule_tags.has_value()) {
+        return false;
+    }
+    const auto& field_tags = field_ctx->getTags();
+    return std::any_of(rule_tags->begin(), rule_tags->end(), [&](const std::string& tag) {
+        return field_tags.find(tag) != field_tags.end();
+    });
+}
+
+}  // namespace
+
 // transformLeafValue hands one value to the field transform, when the rule's tags overlap the
 // field's. Shared by the primitive case and by a value-type message, which a rule sees as a
 // single value rather than as a record.
@@ -217,6 +238,11 @@ ProtobufVariant transformRecursive(
             // one at a time, so a rule tagged for the field never fired and the message
             // came back unchanged with no error. Ported from the JVM client's #4538.
             if (isCelLeafMessage(msg_ptr->GetDescriptor())) {
+                return transformLeafValue(ctx, message);
+            }
+            // A tagged variant is one value to the field transform, metadata and value
+            // together; its field type stays Record, so CEL_FIELD skips it.
+            if (isTaggedVariant(ctx, msg_ptr->GetDescriptor())) {
                 return transformLeafValue(ctx, message);
             }
 

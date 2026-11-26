@@ -835,6 +835,76 @@ TEST(ProtobufTest, FieldEncryption) {
     EXPECT_EQ(obj2->oneof_string(), expected_obj.oneof_string());
 }
 
+TEST(ProtobufTest, FieldEncryptionVariant) {
+    LocalKmsDriver::registerDriver();
+
+    std::vector<std::string> urls = {"mock://"};
+    auto client_config = std::make_shared<const ClientConfiguration>(urls);
+    auto client = std::make_shared<MockSchemaRegistryClient>(client_config);
+
+    std::unordered_map<std::string, std::string> rule_config;
+    rule_config["secret"] = "mysecret";
+    auto ser_conf = SerializerConfig(
+        false, std::make_optional(SchemaSelector::useLatestVersion()), true, false,
+        rule_config);
+    auto deser_conf = DeserializerConfig(std::nullopt, false, rule_config);
+
+    // Only the confluent.type.Variant field "data" carries the DATA tag.
+    const std::string metadata("\x01\x00\x00", 3);
+    const std::string value("\x00", 1);
+    parity::ParityPlain obj;
+    obj.mutable_data()->set_metadata(metadata);
+    obj.mutable_data()->set_value(value);
+
+    Rule rule;
+    rule.setName("test-encrypt");
+    rule.setKind(Kind::Transform);
+    rule.setMode(Mode::WriteRead);
+    rule.setType("ENCRYPT");
+    rule.setTags(std::vector<std::string>{"DATA"});
+    rule.setParams(std::map<std::string, std::string>{{"encrypt.kek.name", "kek1"},
+                                                      {"encrypt.kms.type", "local-kms"},
+                                                      {"encrypt.kms.key.id", "mykey"}});
+    rule.setOnFailure("ERROR,NONE");
+
+    RuleSet rule_set;
+    rule_set.setDomainRules(std::vector<Rule>{rule});
+
+    Schema schema;
+    schema.setSchemaType("PROTOBUF");
+    schema.setRuleSet(rule_set);
+    schema.setSchema(protobuf::utils::schemaToString(obj.GetDescriptor()->file()));
+    client->registerSchema("test-value", schema, false);
+
+    auto rule_registry = std::make_shared<RuleRegistry>();
+    rule_registry->registerExecutor(std::make_shared<FieldEncryptionExecutor>());
+    ProtobufSerializer<parity::ParityPlain> ser(client, std::nullopt, rule_registry, ser_conf);
+    ProtobufDeserializer<parity::ParityPlain> deser(client, rule_registry, deser_conf);
+    // Without the executor the read rule fails to NONE, which leaves the ciphertext.
+    ProtobufDeserializer<parity::ParityPlain> raw_deser(
+        client, std::make_shared<RuleRegistry>(), deser_conf);
+
+    SerializationContext ser_ctx;
+    ser_ctx.topic = "test";
+    ser_ctx.serde_type = SerdeType::Value;
+    ser_ctx.serde_format = SerdeFormat::Protobuf;
+    ser_ctx.headers = std::nullopt;
+
+    auto bytes = ser.serialize(ser_ctx, obj);
+
+    auto raw_ptr = raw_deser.deserialize(ser_ctx, bytes);
+    auto raw = dynamic_cast<const parity::ParityPlain *>(raw_ptr.get());
+    ASSERT_NE(raw, nullptr);
+    EXPECT_NE(raw->data().metadata(), metadata);
+    EXPECT_NE(raw->data().value(), value);
+
+    auto obj2_ptr = deser.deserialize(ser_ctx, bytes);
+    auto obj2 = dynamic_cast<const parity::ParityPlain *>(obj2_ptr.get());
+    ASSERT_NE(obj2, nullptr);
+    EXPECT_EQ(obj2->data().metadata(), metadata);
+    EXPECT_EQ(obj2->data().value(), value);
+}
+
 #endif
 
 // AssociatedNameStrategy Tests
