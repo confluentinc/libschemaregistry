@@ -245,6 +245,23 @@ ProtobufVariant transformRecursive(
             if (isTaggedVariant(ctx, msg_ptr->GetDescriptor())) {
                 return transformLeafValue(ctx, message);
             }
+            // A map arrives as entry messages, whose value field has no tags of its own, so
+            // a variant value of a tagged map is handed over here, typed Record, instead.
+            const auto* entry_desc = msg_ptr->GetDescriptor();
+            if (entry_desc->options().map_entry() &&
+                isTaggedVariant(ctx, entry_desc->map_value()->message_type())) {
+                auto entry =
+                    std::unique_ptr<google::protobuf::Message>(msg_ptr->New());
+                entry->CopyFrom(*msg_ptr);
+                const auto* value_fd = entry_desc->map_value();
+                if (entry->GetReflection()->HasField(*entry, value_fd)) {
+                    ctx.setCurrentFieldType(FieldType::Record);
+                    setMessageField(
+                        entry.get(), value_fd,
+                        transformLeafValue(ctx, getMessageFieldValue(entry.get(), value_fd)));
+                }
+                return ProtobufVariant(std::move(entry));
+            }
 
             auto result =
                 std::unique_ptr<google::protobuf::Message>(msg_ptr->New());

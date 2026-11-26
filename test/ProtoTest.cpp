@@ -835,7 +835,30 @@ TEST(ProtobufTest, FieldEncryption) {
     EXPECT_EQ(obj2->oneof_string(), expected_obj.oneof_string());
 }
 
-TEST(ProtobufTest, FieldEncryptionVariant) {
+namespace {
+
+const std::string kVariantMetadata("\x01\x00\x00", 3);
+const std::string kVariantValue("\x00", 1);
+
+void fillVariant(confluent::type::Variant *variant) {
+    variant->set_metadata(kVariantMetadata);
+    variant->set_value(kVariantValue);
+}
+
+void expectVariantEncrypted(const confluent::type::Variant &variant) {
+    EXPECT_NE(variant.metadata(), kVariantMetadata);
+    EXPECT_NE(variant.value(), kVariantValue);
+}
+
+void expectVariantPlain(const confluent::type::Variant &variant) {
+    EXPECT_EQ(variant.metadata(), kVariantMetadata);
+    EXPECT_EQ(variant.value(), kVariantValue);
+}
+
+// Serializes `obj` under an ENCRYPT rule on `tag`, and reads it back without the executor (as
+// written) and with it (decrypted).
+template <typename T>
+std::pair<T, T> serializeWithProtobufEncryption(const T &obj, const std::string &tag) {
     LocalKmsDriver::registerDriver();
 
     std::vector<std::string> urls = {"mock://"};
@@ -849,19 +872,12 @@ TEST(ProtobufTest, FieldEncryptionVariant) {
         rule_config);
     auto deser_conf = DeserializerConfig(std::nullopt, false, rule_config);
 
-    // Only the confluent.type.Variant field "data" carries the DATA tag.
-    const std::string metadata("\x01\x00\x00", 3);
-    const std::string value("\x00", 1);
-    parity::ParityPlain obj;
-    obj.mutable_data()->set_metadata(metadata);
-    obj.mutable_data()->set_value(value);
-
     Rule rule;
     rule.setName("test-encrypt");
     rule.setKind(Kind::Transform);
     rule.setMode(Mode::WriteRead);
     rule.setType("ENCRYPT");
-    rule.setTags(std::vector<std::string>{"DATA"});
+    rule.setTags(std::vector<std::string>{tag});
     rule.setParams(std::map<std::string, std::string>{{"encrypt.kek.name", "kek1"},
                                                       {"encrypt.kms.type", "local-kms"},
                                                       {"encrypt.kms.key.id", "mykey"}});
@@ -878,11 +894,10 @@ TEST(ProtobufTest, FieldEncryptionVariant) {
 
     auto rule_registry = std::make_shared<RuleRegistry>();
     rule_registry->registerExecutor(std::make_shared<FieldEncryptionExecutor>());
-    ProtobufSerializer<parity::ParityPlain> ser(client, std::nullopt, rule_registry, ser_conf);
-    ProtobufDeserializer<parity::ParityPlain> deser(client, rule_registry, deser_conf);
+    ProtobufSerializer<T> ser(client, std::nullopt, rule_registry, ser_conf);
+    ProtobufDeserializer<T> deser(client, rule_registry, deser_conf);
     // Without the executor the read rule fails to NONE, which leaves the ciphertext.
-    ProtobufDeserializer<parity::ParityPlain> raw_deser(
-        client, std::make_shared<RuleRegistry>(), deser_conf);
+    ProtobufDeserializer<T> raw_deser(client, std::make_shared<RuleRegistry>(), deser_conf);
 
     SerializationContext ser_ctx;
     ser_ctx.topic = "test";
@@ -891,19 +906,44 @@ TEST(ProtobufTest, FieldEncryptionVariant) {
     ser_ctx.headers = std::nullopt;
 
     auto bytes = ser.serialize(ser_ctx, obj);
-
-    auto raw_ptr = raw_deser.deserialize(ser_ctx, bytes);
-    auto raw = dynamic_cast<const parity::ParityPlain *>(raw_ptr.get());
-    ASSERT_NE(raw, nullptr);
-    EXPECT_NE(raw->data().metadata(), metadata);
-    EXPECT_NE(raw->data().value(), value);
-
-    auto obj2_ptr = deser.deserialize(ser_ctx, bytes);
-    auto obj2 = dynamic_cast<const parity::ParityPlain *>(obj2_ptr.get());
-    ASSERT_NE(obj2, nullptr);
-    EXPECT_EQ(obj2->data().metadata(), metadata);
-    EXPECT_EQ(obj2->data().value(), value);
+    T written;
+    written.CopyFrom(*raw_deser.deserialize(ser_ctx, bytes));
+    T decrypted;
+    decrypted.CopyFrom(*deser.deserialize(ser_ctx, bytes));
+    return {written, decrypted};
 }
+
+}  // namespace
+
+TEST(ProtobufTest, FieldEncryptionVariant) {
+    // Only the confluent.type.Variant field "data" carries the DATA tag.
+    parity::ParityPlain obj;
+    fillVariant(obj.mutable_data());
+    auto [written, decrypted] = serializeWithProtobufEncryption(obj, "DATA");
+    expectVariantEncrypted(written.data());
+    expectVariantPlain(decrypted.data());
+}
+
+TEST(ProtobufTest, FieldEncryptionRepeatedVariant) {
+    parity::VariantContainers obj;
+    fillVariant(obj.add_items());
+    auto [written, decrypted] = serializeWithProtobufEncryption(obj, "ITEMS");
+    ASSERT_EQ(written.items_size(), 1);
+    expectVariantEncrypted(written.items(0));
+    ASSERT_EQ(decrypted.items_size(), 1);
+    expectVariantPlain(decrypted.items(0));
+}
+
+TEST(ProtobufTest, FieldEncryptionVariantMapValue) {
+    parity::VariantContainers obj;
+    fillVariant(&(*obj.mutable_by_key())["k"]);
+    auto [written, decrypted] = serializeWithProtobufEncryption(obj, "BYKEY");
+    ASSERT_EQ(written.by_key().count("k"), 1);
+    expectVariantEncrypted(written.by_key().at("k"));
+    ASSERT_EQ(decrypted.by_key().count("k"), 1);
+    expectVariantPlain(decrypted.by_key().at("k"));
+}
+
 
 #endif
 
