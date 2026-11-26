@@ -14,6 +14,7 @@
 
 #include "confluent/meta.pb.h"
 #include "confluent/type/decimal.pb.h"
+#include "confluent/type/variant.pb.h"
 #include "schemaregistry/serdes/protobuf/ProtobufUtils.h"
 
 // Forward declaration for transformFields function from ProtobufUtils.cpp
@@ -116,6 +117,7 @@ void ProtobufSerde::initPool(google::protobuf::DescriptorPool *pool) {
 
     addFileToPool(pool, confluent::Meta::descriptor()->file());
     addFileToPool(pool, confluent::type::Decimal::descriptor()->file());
+    addFileToPool(pool, confluent::type::Variant::descriptor()->file());
 }
 
 void ProtobufSerde::clear() {

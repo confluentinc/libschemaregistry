@@ -38,6 +38,7 @@
 #include "test/dep.pb.h"
 #include "test/example.pb.h"
 #include "test/nested.pb.h"
+#include "test/parity.pb.h"
 #include "test/test.pb.h"
 
 using namespace schemaregistry::serdes;
@@ -278,6 +279,35 @@ TEST(ProtobufTest, DynamicDeserialization) {
     EXPECT_EQ(obj2_ptr->GetDescriptor()->full_name(),
               test::Author::descriptor()->full_name());
     EXPECT_EQ(obj2_ptr->SerializeAsString(), obj.SerializeAsString());
+}
+
+// A schema importing confluent/type/variant.proto resolves it from the pool, like decimal.proto.
+TEST(ProtobufTest, VariantImportSerialization) {
+    std::vector<std::string> urls = {"mock://"};
+    auto client_config = std::make_shared<const ClientConfiguration>(urls);
+    auto client = std::make_shared<MockSchemaRegistryClient>(client_config);
+    auto rule_registry = std::make_shared<RuleRegistry>();
+
+    parity::ParityPlain obj;
+    obj.mutable_data()->set_metadata(std::string("\x01\x00\x00", 3));
+    obj.mutable_data()->set_value(std::string("\x00", 1));
+
+    ProtobufSerializer<parity::ParityPlain> ser(client, std::nullopt, rule_registry,
+                                                SerializerConfig::createDefault());
+    ProtobufDeserializer<parity::ParityPlain> deser(client, rule_registry,
+                                                    DeserializerConfig::createDefault());
+
+    SerializationContext ser_ctx;
+    ser_ctx.topic = "test";
+    ser_ctx.serde_type = SerdeType::Value;
+    ser_ctx.serde_format = SerdeFormat::Protobuf;
+    ser_ctx.headers = std::nullopt;
+
+    auto obj2_ptr = deser.deserialize(ser_ctx, ser.serialize(ser_ctx, obj));
+    auto obj2 = dynamic_cast<const parity::ParityPlain *>(obj2_ptr.get());
+    ASSERT_NE(obj2, nullptr);
+    EXPECT_EQ(obj2->data().metadata(), obj.data().metadata());
+    EXPECT_EQ(obj2->data().value(), obj.data().value());
 }
 
 TEST(ProtobufTest, GuidInHeader) {
