@@ -1392,6 +1392,157 @@ TEST(AvroTest, EncryptionDekRotationF1Preserialized) {
     EXPECT_EQ(deserialized_record.fieldAt(0).value<std::string>(), "hello world");
 }
 
+namespace {
+
+const std::string kAvroVariantSchema = R"({"type": "record", "name": "confluent.type.Variant",
+    "logicalType": "variant", "fields": [
+        {"name": "metadata", "type": "bytes"},
+        {"name": "value", "type": "bytes"}]})";
+
+// Where the variant sits in the tagged "payload" field.
+enum class VariantSlot { Field, UnionBranch, ArrayItem, MapValue };
+
+const std::vector<uint8_t> kVariantMetadata = {1, 0, 0};
+const std::vector<uint8_t> kVariantValue = {0};
+
+void fillVariant(::avro::GenericRecord &variant) {
+    variant.setFieldAt(0, ::avro::GenericDatum(kVariantMetadata));
+    variant.setFieldAt(1, ::avro::GenericDatum(kVariantValue));
+}
+
+std::vector<::avro::GenericRecord> payloadVariants(const ::avro::GenericDatum &payload) {
+    std::vector<::avro::GenericRecord> variants;
+    if (payload.type() == ::avro::AVRO_ARRAY) {
+        for (const auto &item : payload.value<::avro::GenericArray>().value()) {
+            variants.push_back(item.value<::avro::GenericRecord>());
+        }
+    } else if (payload.type() == ::avro::AVRO_MAP) {
+        for (const auto &entry : payload.value<::avro::GenericMap>().value()) {
+            variants.push_back(entry.second.value<::avro::GenericRecord>());
+        }
+    } else {
+        variants.push_back(payload.value<::avro::GenericRecord>());
+    }
+    return variants;
+}
+
+// Serializes a record whose PII-tagged "payload" field holds a variant, then checks that the
+// variant's metadata and value were written encrypted and come back decrypted.
+void checkAvroVariantEncryption(const std::string &payload_type, VariantSlot slot) {
+    LocalKmsDriver::registerDriver();
+
+    std::vector<std::string> urls = {"mock://"};
+    auto client_config = std::make_shared<const ClientConfiguration>(urls);
+    auto client = SchemaRegistryClient::newClient(client_config);
+
+    std::unordered_map<std::string, std::string> rule_config = {{"secret", "mysecret"}};
+    auto ser_config = SerializerConfig(
+        false, std::make_optional(SchemaSelector::useLatestVersion()), false, false,
+        rule_config);
+    auto deser_config = DeserializerConfig::createDefault();
+
+    const std::string schema_str = R"({"type": "record", "name": "User", "fields": [
+        {"name": "payload", "confluent:tags": ["PII"], "type": )" + payload_type + "}]}";
+
+    Rule encrypt_rule;
+    encrypt_rule.setName(std::make_optional<std::string>("test-encrypt"));
+    encrypt_rule.setKind(std::make_optional<Kind>(Kind::Transform));
+    encrypt_rule.setMode(std::make_optional<Mode>(Mode::WriteRead));
+    encrypt_rule.setType(std::make_optional<std::string>("ENCRYPT"));
+    encrypt_rule.setTags(std::make_optional<std::vector<std::string>>(
+        std::vector<std::string>{"PII"}));
+    encrypt_rule.setParams(std::make_optional<std::map<std::string, std::string>>(
+        std::map<std::string, std::string>{{"encrypt.kek.name", "kek1"},
+                                           {"encrypt.kms.type", "local-kms"},
+                                           {"encrypt.kms.key.id", "mykey"}}));
+    encrypt_rule.setOnFailure(std::make_optional<std::string>("ERROR,NONE"));
+
+    RuleSet rule_set;
+    rule_set.setDomainRules(std::make_optional<std::vector<Rule>>(
+        std::vector<Rule>{encrypt_rule}));
+
+    Schema schema;
+    schema.setSchemaType(std::make_optional<std::string>("AVRO"));
+    schema.setSchema(std::make_optional<std::string>(schema_str));
+    schema.setRuleSet(std::make_optional<RuleSet>(rule_set));
+    client->registerSchema("test-value", schema, false);
+
+    ::avro::ValidSchema avro_schema = AvroSerializer::compileJsonSchema(schema_str);
+    ::avro::GenericDatum datum(avro_schema);
+    auto &payload = datum.value<::avro::GenericRecord>().fieldAt(0);
+    switch (slot) {
+        case VariantSlot::Field:
+            fillVariant(payload.value<::avro::GenericRecord>());
+            break;
+        case VariantSlot::UnionBranch:
+            payload.selectBranch(2);
+            fillVariant(payload.value<::avro::GenericRecord>());
+            break;
+        case VariantSlot::ArrayItem: {
+            auto &array = payload.value<::avro::GenericArray>();
+            ::avro::GenericDatum item(array.schema()->leafAt(0));
+            fillVariant(item.value<::avro::GenericRecord>());
+            array.value().push_back(item);
+            break;
+        }
+        case VariantSlot::MapValue: {
+            auto &map = payload.value<::avro::GenericMap>();
+            ::avro::GenericDatum item(map.schema()->leafAt(1));
+            fillVariant(item.value<::avro::GenericRecord>());
+            map.value().emplace_back("k", item);
+            break;
+        }
+    }
+
+    auto rule_registry = std::make_shared<RuleRegistry>();
+    rule_registry->registerExecutor(
+        std::make_shared<FieldEncryptionExecutor>(std::make_shared<SystemClock>()));
+    AvroSerializer serializer(client, std::nullopt, rule_registry, ser_config);
+    AvroDeserializer deserializer(client, rule_registry, deser_config);
+    // Without the executor the read rule fails to NONE, which leaves the ciphertext.
+    AvroDeserializer raw_deserializer(client, std::make_shared<RuleRegistry>(), deser_config);
+
+    SerializationContext ser_ctx;
+    ser_ctx.topic = "test";
+    ser_ctx.serde_type = SerdeType::Value;
+    ser_ctx.serde_format = SerdeFormat::Avro;
+
+    auto bytes = serializer.serialize(ser_ctx, datum);
+
+    auto raw = raw_deserializer.deserialize(ser_ctx, bytes);
+    auto raw_variants = payloadVariants(raw.value.value<::avro::GenericRecord>().fieldAt(0));
+    ASSERT_EQ(raw_variants.size(), 1);
+    EXPECT_NE(raw_variants[0].fieldAt(0).value<std::vector<uint8_t>>(), kVariantMetadata);
+    EXPECT_NE(raw_variants[0].fieldAt(1).value<std::vector<uint8_t>>(), kVariantValue);
+
+    auto result = deserializer.deserialize(ser_ctx, bytes);
+    auto variants = payloadVariants(result.value.value<::avro::GenericRecord>().fieldAt(0));
+    ASSERT_EQ(variants.size(), 1);
+    EXPECT_EQ(variants[0].fieldAt(0).value<std::vector<uint8_t>>(), kVariantMetadata);
+    EXPECT_EQ(variants[0].fieldAt(1).value<std::vector<uint8_t>>(), kVariantValue);
+}
+
+}  // namespace
+
+TEST(AvroTest, FieldEncryptionVariant) {
+    checkAvroVariantEncryption(kAvroVariantSchema, VariantSlot::Field);
+}
+
+TEST(AvroTest, FieldEncryptionVariantInUnion) {
+    checkAvroVariantEncryption(R"(["null", "string", )" + kAvroVariantSchema + "]",
+                               VariantSlot::UnionBranch);
+}
+
+TEST(AvroTest, FieldEncryptionVariantInArray) {
+    checkAvroVariantEncryption(R"({"type": "array", "items": )" + kAvroVariantSchema + "}",
+                               VariantSlot::ArrayItem);
+}
+
+TEST(AvroTest, FieldEncryptionVariantInMap) {
+    checkAvroVariantEncryption(R"({"type": "map", "values": )" + kAvroVariantSchema + "}",
+                               VariantSlot::MapValue);
+}
+
 #endif
 
 
