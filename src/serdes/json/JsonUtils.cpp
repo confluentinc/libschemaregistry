@@ -312,20 +312,20 @@ FieldType scalarFieldType(const std::string &type, bool has_properties) {
     return FieldType::Null;
 }
 
-/// Whether a schema object accepts any value: it has no keyword that constrains one, as in {}
-/// or a schema carrying only annotations such as confluent:tags.
-bool isEmptySchema(const jsoncons::ojson &schema) {
-    static const std::unordered_set<std::string> kConstraintKeywords = {
+/// Whether a schema object gives its value no type: nothing that names one, picks one or leads
+/// the walk to subschemas of the value. Value constraints alone, as in {"minLength": 3}, do not.
+bool isUntypedSchema(const jsoncons::ojson &schema) {
+    static const std::unordered_set<std::string> kTypingKeywords = {
         "type", "enum", "const", "$ref", "$dynamicRef", "$recursiveRef", "allOf", "anyOf",
         "oneOf", "not", "if", "then", "else", "properties", "patternProperties",
-        "additionalProperties", "required", "minProperties", "maxProperties", "propertyNames",
-        "dependencies", "dependentRequired", "dependentSchemas", "unevaluatedProperties",
-        "items", "prefixItems", "additionalItems", "contains", "minContains", "maxContains",
-        "minItems", "maxItems", "uniqueItems", "unevaluatedItems", "minLength", "maxLength",
-        "pattern", "format", "contentEncoding", "contentMediaType", "minimum", "maximum",
-        "exclusiveMinimum", "exclusiveMaximum", "multipleOf"};
+        "dependentSchemas", "items", "prefixItems", "additionalItems"};
+    // These lead to subschemas only as a schema object; as a boolean they only constrain.
+    static const std::unordered_set<std::string> kSchemaValuedKeywords = {
+        "additionalProperties", "unevaluatedProperties", "unevaluatedItems"};
     for (const auto &member : schema.object_range()) {
-        if (kConstraintKeywords.count(std::string(member.key())) > 0) {
+        const std::string key(member.key());
+        if (kTypingKeywords.count(key) > 0 ||
+            (kSchemaValuedKeywords.count(key) > 0 && member.value().is_object())) {
             return false;
         }
     }
@@ -361,7 +361,7 @@ FieldType getFieldType(const jsoncons::ojson &schema) {
         // are separate nodes and the walk types each of them on its own.
         if (has_combined) return FieldType::Combined;
         // Any is not a primitive, so CEL_FIELD leaves it alone and encryption rejects it.
-        if (schema.is_object() && isEmptySchema(schema)) return FieldType::Any;
+        if (schema.is_object() && isUntypedSchema(schema)) return FieldType::Any;
         return FieldType::Null;
     }
 

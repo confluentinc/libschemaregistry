@@ -1770,6 +1770,29 @@ TEST(JsonTest, FieldEncryptionVariantWithOtherTagAllowed) {
     EXPECT_EQ(result.written, nlohmann::json::parse(message));
 }
 
+// Value constraints alone give a field no type, so it is a variant too.
+TEST(JsonTest, FieldEncryptionTypelessMinLengthRejected) {
+    expectJsonVariantEncryptionRejected(R"({"minLength": 3, "confluent:tags": ["PII"]})",
+                                        R"("123-45-6789")", "ANY");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMinItemsRejected) {
+    expectJsonVariantEncryptionRejected(R"({"minItems": 1, "confluent:tags": ["PII"]})",
+                                        R"(["123-45-6789"])", "ANY");
+}
+
+// Declared properties make a typeless schema a record; its tagged property is encrypted.
+TEST(JsonTest, FieldEncryptionTypelessContainer) {
+    const std::string message = jsonVariantMessage(R"({"name": "bob"})");
+    auto result = serializeWithJsonEncryption(
+        jsonVariantSchema(
+            R"({"properties": {"name": {"type": "string", "confluent:tags": ["PII"]}}})"),
+        "PII", message);
+    EXPECT_EQ(result.decrypted, nlohmann::json::parse(message));
+    EXPECT_EQ(result.written["id"], "1");
+    EXPECT_NE(result.written["profile"]["name"], "bob");
+}
+
 #endif
 
 // AssociatedNameStrategy Tests
