@@ -1729,17 +1729,29 @@ TEST(JsonTest, FieldEncryptionNullableVariantRejected) {
     }
 }
 
-TEST(JsonTest, FieldEncryptionVariantInTaggedObjectRejected) {
+// The tagged object is handed to the transform and rejected whole, so the {} inside is never
+// reached.
+TEST(JsonTest, FieldEncryptionTaggedObjectWithVariantRejectedWhole) {
     expectJsonVariantEncryptionRejected(
         R"({"type": "object", "confluent:tags": ["PII"], "properties":
             {"name": {"type": "string"}, "extra": {}}})",
         R"({"name": "bob", "extra": {"ssn": "123-45-6789"}})", "RECORD");
 }
 
-TEST(JsonTest, FieldEncryptionVariantInTaggedArrayRejected) {
+// The tagged array is handed to the transform and rejected whole, so the items: {} inside is
+// never reached.
+TEST(JsonTest, FieldEncryptionTaggedArrayWithVariantRejectedWhole) {
     expectJsonVariantEncryptionRejected(
         R"({"type": "array", "confluent:tags": ["PII"], "items": {}})",
         R"([{"ssn": "123-45-6789"}])", "ARRAY");
+}
+
+// Any tagged object is rejected whole, even one holding only a typed string.
+TEST(JsonTest, FieldEncryptionTaggedObjectRejectedWhole) {
+    expectJsonVariantEncryptionRejected(
+        R"({"type": "object", "properties": {"name": {"type": "string"}},
+            "confluent:tags": ["PII"]})",
+        R"({"name": "bob"})", "RECORD");
 }
 
 TEST(JsonTest, FieldEncryptionVariantInCombinedRejected) {
