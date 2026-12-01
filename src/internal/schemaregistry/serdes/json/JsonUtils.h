@@ -95,6 +95,12 @@ namespace schema_navigation {
 FieldType getFieldType(const jsoncons::ojson &schema);
 
 /**
+ * Get field type from JSON schema and the value it holds: an untyped schema with a string
+ * keyword (minLength, maxLength, pattern, format) holding a string is a String field
+ */
+FieldType getFieldType(const jsoncons::ojson &schema, const jsoncons::ojson &value);
+
+/**
  * Check if a schema defines an object type
  * @param schema JSON schema object
  * @return True if schema defines an object

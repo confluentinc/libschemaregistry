@@ -181,7 +181,7 @@ jsoncons::ojson transformFieldWithContext(RuleContext &ctx,
                                           const jsoncons::ojson &containing,
                                           const jsoncons::ojson &value) {
     // Get field type from schema
-    FieldType field_type = schema_navigation::getFieldType(schema);
+    FieldType field_type = schema_navigation::getFieldType(schema, value);
 
     // Get field name from path
     std::string field_name = path_utils::getFieldName(path);
@@ -229,7 +229,7 @@ jsoncons::ojson transform(RuleContext &ctx, const jsoncons::ojson &schema,
     // Field-level transformation logic
     auto field_ctx = ctx.currentField();
     if (field_ctx.has_value()) {
-        ctx.setCurrentFieldType(schema_navigation::getFieldType(schema));
+        ctx.setCurrentFieldType(schema_navigation::getFieldType(schema, value));
 
         auto rule_tags = ctx.getRule().getTags();
         std::unordered_set<std::string> rule_tags_set;
@@ -312,9 +312,33 @@ FieldType scalarFieldType(const std::string &type, bool has_properties) {
     return FieldType::Null;
 }
 
+/// Whether a schema object gives its value no type: nothing that names one, picks one or leads
+/// the walk to subschemas of the value. Value constraints alone, as in {"minLength": 3}, do not.
+bool isUntypedSchema(const jsoncons::ojson &schema) {
+    static const std::unordered_set<std::string> kTypingKeywords = {
+        "type", "enum", "const", "$ref", "$dynamicRef", "$recursiveRef", "allOf", "anyOf",
+        "oneOf", "not", "if", "then", "else", "properties", "patternProperties",
+        "dependentSchemas", "items", "prefixItems", "additionalItems"};
+    // These lead to subschemas only as a schema object; as a boolean they only constrain.
+    static const std::unordered_set<std::string> kSchemaValuedKeywords = {
+        "additionalProperties", "unevaluatedProperties", "unevaluatedItems"};
+    for (const auto &member : schema.object_range()) {
+        const std::string key(member.key());
+        if (kTypingKeywords.count(key) > 0 ||
+            (kSchemaValuedKeywords.count(key) > 0 && member.value().is_object())) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 FieldType getFieldType(const jsoncons::ojson &schema) {
+    // The boolean schema true accepts any value, like {}.
+    if (schema.is_bool()) {
+        return schema.as<bool>() ? FieldType::Any : FieldType::Null;
+    }
     const bool has_properties = schema.contains("properties") &&
                                 schema["properties"].is_object() &&
                                 !schema["properties"].empty();
@@ -336,6 +360,8 @@ FieldType getFieldType(const jsoncons::ojson &schema) {
         // A node built only from allOf/anyOf/oneOf is not any single type. Its branches
         // are separate nodes and the walk types each of them on its own.
         if (has_combined) return FieldType::Combined;
+        // Any is not a primitive, so CEL_FIELD leaves it alone and encryption rejects it.
+        if (schema.is_object() && isUntypedSchema(schema)) return FieldType::Any;
         return FieldType::Null;
     }
 
@@ -362,6 +388,19 @@ FieldType getFieldType(const jsoncons::ojson &schema) {
         return FieldType::Enum;
     }
     return scalarFieldType(schema["type"].as<std::string>(), has_properties);
+}
+
+FieldType getFieldType(const jsoncons::ojson &schema, const jsoncons::ojson &value) {
+    static const char *const kStringKeywords[] = {"minLength", "maxLength", "pattern", "format"};
+    FieldType field_type = getFieldType(schema);
+    if (field_type == FieldType::Any && value.is_string() && schema.is_object()) {
+        for (const char *keyword : kStringKeywords) {
+            if (schema.contains(keyword)) {
+                return FieldType::String;
+            }
+        }
+    }
+    return field_type;
 }
 
 bool isObjectSchema(const jsoncons::ojson &schema) {
