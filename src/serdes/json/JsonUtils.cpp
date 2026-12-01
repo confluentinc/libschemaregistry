@@ -181,7 +181,7 @@ jsoncons::ojson transformFieldWithContext(RuleContext &ctx,
                                           const jsoncons::ojson &containing,
                                           const jsoncons::ojson &value) {
     // Get field type from schema
-    FieldType field_type = schema_navigation::getFieldType(schema);
+    FieldType field_type = schema_navigation::getFieldType(schema, value);
 
     // Get field name from path
     std::string field_name = path_utils::getFieldName(path);
@@ -229,7 +229,7 @@ jsoncons::ojson transform(RuleContext &ctx, const jsoncons::ojson &schema,
     // Field-level transformation logic
     auto field_ctx = ctx.currentField();
     if (field_ctx.has_value()) {
-        ctx.setCurrentFieldType(schema_navigation::getFieldType(schema));
+        ctx.setCurrentFieldType(schema_navigation::getFieldType(schema, value));
 
         auto rule_tags = ctx.getRule().getTags();
         std::unordered_set<std::string> rule_tags_set;
@@ -388,6 +388,19 @@ FieldType getFieldType(const jsoncons::ojson &schema) {
         return FieldType::Enum;
     }
     return scalarFieldType(schema["type"].as<std::string>(), has_properties);
+}
+
+FieldType getFieldType(const jsoncons::ojson &schema, const jsoncons::ojson &value) {
+    static const char *const kStringKeywords[] = {"minLength", "maxLength", "pattern", "format"};
+    FieldType field_type = getFieldType(schema);
+    if (field_type == FieldType::Any && value.is_string() && schema.is_object()) {
+        for (const char *keyword : kStringKeywords) {
+            if (schema.contains(keyword)) {
+                return FieldType::String;
+            }
+        }
+    }
+    return field_type;
 }
 
 bool isObjectSchema(const jsoncons::ojson &schema) {

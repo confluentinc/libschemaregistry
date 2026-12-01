@@ -1782,10 +1782,123 @@ TEST(JsonTest, FieldEncryptionVariantWithOtherTagAllowed) {
     EXPECT_EQ(result.written, nlohmann::json::parse(message));
 }
 
-// Value constraints alone give a field no type, so it is a variant too.
-TEST(JsonTest, FieldEncryptionTypelessMinLengthRejected) {
-    expectJsonVariantEncryptionRejected(R"({"minLength": 3, "confluent:tags": ["PII"]})",
-                                        R"("123-45-6789")", "ANY");
+namespace {
+
+void expectJsonStringEncrypted(const std::string &profile_schema) {
+    const std::string message = jsonVariantMessage(R"("secret")");
+    auto result = serializeWithJsonEncryption(jsonVariantSchema(profile_schema), "PII", message);
+    EXPECT_EQ(result.decrypted, nlohmann::json::parse(message));
+    EXPECT_EQ(result.written["id"], "1");
+    EXPECT_TRUE(result.written["profile"].is_string());
+    EXPECT_NE(result.written["profile"], "secret");
+}
+
+}  // namespace
+
+// An untyped schema with a string keyword holding a string is a string field; holding
+// anything else it is a variant.
+TEST(JsonTest, FieldEncryptionTypelessMinLengthString) {
+    expectJsonStringEncrypted(R"({"minLength": 3, "confluent:tags": ["PII"]})");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMinLengthNonStringRejected) {
+    const std::string schema = R"({"minLength": 3, "confluent:tags": ["PII"]})";
+    for (const std::string profile : {R"({"ssn": "secret"})", "42", R"(["secret"])"}) {
+        expectJsonVariantEncryptionRejected(schema, profile, "ANY");
+    }
+}
+
+TEST(JsonTest, FieldEncryptionTypelessFormatString) {
+    expectJsonStringEncrypted(R"({"format": "email", "confluent:tags": ["PII"]})");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessFormatNumberRejected) {
+    expectJsonVariantEncryptionRejected(R"({"format": "email", "confluent:tags": ["PII"]})",
+                                        "42", "ANY");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessPatternString) {
+    expectJsonStringEncrypted(R"({"pattern": "^s", "confluent:tags": ["PII"]})");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMaxLengthString) {
+    expectJsonStringEncrypted(R"({"maxLength": 10, "confluent:tags": ["PII"]})");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMinLengthMinimumString) {
+    expectJsonStringEncrypted(R"({"minLength": 3, "minimum": 1, "confluent:tags": ["PII"]})");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMinLengthMinimumNumberRejected) {
+    expectJsonVariantEncryptionRejected(
+        R"({"minLength": 3, "minimum": 1, "confluent:tags": ["PII"]})", "42", "ANY");
+}
+
+TEST(JsonTest, FieldEncryptionTypelessMinLengthMinItemsString) {
+    expectJsonStringEncrypted(R"({"minLength": 3, "minItems": 1, "confluent:tags": ["PII"]})");
+}
+
+// Without a string keyword an untyped schema is a variant whatever it holds.
+TEST(JsonTest, FieldEncryptionTypelessMinItemsStringRejected) {
+    expectJsonVariantEncryptionRejected(R"({"minItems": 1, "confluent:tags": ["PII"]})",
+                                        R"("secret")", "ANY");
+}
+
+namespace {
+
+// Serializes `message` under a tagged CEL_FIELD rule appending "-x" and reads it back.
+nlohmann::json serializeWithJsonCelField(const std::string &schema_str,
+                                         const std::string &message) {
+    std::vector<std::string> urls = {"mock://"};
+    auto client_config = std::make_shared<const ClientConfiguration>(urls);
+    auto client = SchemaRegistryClient::newClient(client_config);
+    auto ser_conf = SerializerConfig(
+        false, std::make_optional(SchemaSelector::useLatestVersion()), false, false, {});
+
+    Rule rule;
+    rule.setName(std::make_optional<std::string>("test-cel"));
+    rule.setKind(std::make_optional<Kind>(Kind::Transform));
+    rule.setMode(std::make_optional<Mode>(Mode::Write));
+    rule.setType(std::make_optional<std::string>("CEL_FIELD"));
+    rule.setTags(std::make_optional<std::vector<std::string>>(std::vector<std::string>{"PII"}));
+    rule.setExpr(std::make_optional<std::string>("value + '-x'"));
+
+    RuleSet rule_set;
+    rule_set.setDomainRules(std::make_optional<std::vector<Rule>>(std::vector<Rule>{rule}));
+
+    Schema schema;
+    schema.setSchemaType(std::make_optional<std::string>("JSON"));
+    schema.setSchema(std::make_optional<std::string>(schema_str));
+    schema.setRuleSet(std::make_optional<RuleSet>(rule_set));
+    client->registerSchema("test-value", schema, false);
+
+    auto rule_registry = std::make_shared<RuleRegistry>();
+    rule_registry->registerExecutor(std::make_shared<CelFieldExecutor>());
+    JsonSerializer serializer(client, std::nullopt, rule_registry, ser_conf);
+    JsonDeserializer deserializer(client, rule_registry, DeserializerConfig::createDefault());
+
+    SerializationContext ser_ctx;
+    ser_ctx.topic = "test";
+    ser_ctx.serde_type = SerdeType::Value;
+    ser_ctx.serde_format = SerdeFormat::Json;
+    return deserializer.deserialize(
+        ser_ctx, serializer.serialize(ser_ctx, nlohmann::json::parse(message)));
+}
+
+}  // namespace
+
+TEST(JsonTest, CelFieldTypelessMinLengthString) {
+    auto result = serializeWithJsonCelField(
+        jsonVariantSchema(R"({"minLength": 3, "confluent:tags": ["PII"]})"),
+        jsonVariantMessage(R"("secret")"));
+    EXPECT_EQ(result, nlohmann::json::parse(jsonVariantMessage(R"("secret-x")")));
+}
+
+TEST(JsonTest, CelFieldTypelessMinLengthObjectSkipped) {
+    const std::string message = jsonVariantMessage(R"({"ssn": "secret"})");
+    auto result = serializeWithJsonCelField(
+        jsonVariantSchema(R"({"minLength": 3, "confluent:tags": ["PII"]})"), message);
+    EXPECT_EQ(result, nlohmann::json::parse(message));
 }
 
 TEST(JsonTest, FieldEncryptionTypelessMinItemsRejected) {
