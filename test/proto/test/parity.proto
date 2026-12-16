@@ -114,3 +114,12 @@ message OneofChoice {
   int32 total_amount = 3;
   string label = 4;
 }
+
+// Variants in a repeated field and as map values, each field under its own tag, for field
+// encryption.
+message VariantContainers {
+  repeated .confluent.type.Variant items = 1 [(.confluent.field_meta) = { tags: ["ITEMS"] }];
+  map<string, .confluent.type.Variant> by_key = 2 [(.confluent.field_meta) = {
+    tags: ["BYKEY"]
+  }];
+}

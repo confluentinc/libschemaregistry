@@ -156,7 +156,9 @@ enum class FieldType {
     Float,
     Double,
     Boolean,
-    Null
+    Null,
+    // A JSON Schema field that accepts any value, such as {}
+    Any
 };
 
 /**

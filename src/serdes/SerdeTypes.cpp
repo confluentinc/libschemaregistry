@@ -81,6 +81,8 @@ std::string fieldTypeToString(FieldType type) {
             return "BOOLEAN";
         case FieldType::Null:
             return "NULL";
+        case FieldType::Any:
+            return "ANY";
         default:
             return "UNKNOWN";
     }

@@ -1,5 +1,6 @@
 #include "schemaregistry/serdes/avro/AvroUtils.h"
 
+#include <algorithm>
 #include <avro/Exception.hh>
 #include <avro/Stream.hh>
 #include <iostream>
@@ -59,6 +60,99 @@ std::pair<size_t, ::avro::NodePtr> resolveUnionNode(const ::avro::NodePtr &root,
 
 FieldType nodeToFieldType(const ::avro::NodePtr &node);
 
+// Hands one value to the field transform, when the rule's tags overlap the field's.
+::avro::GenericDatum transformLeaf(RuleContext &ctx, const ::avro::NodePtr &schema_root,
+                                   const ::avro::GenericDatum &datum) {
+    // Field-level transformation logic
+    auto field_ctx = ctx.currentField();
+    if (field_ctx.has_value()) {
+        // The field was entered with the type its schema declares,
+        // which for a union field is only Combined. Narrow it to the
+        // type of the branch the value holds, so that a rule on, say, a
+        // ["null","string"] field sees a string.
+        ctx.setCurrentFieldType(nodeToFieldType(schema_root));
+
+        auto rule_tags = ctx.getRule().getTags();
+        std::unordered_set<std::string> rule_tags_set;
+        if (rule_tags.has_value()) {
+            rule_tags_set = std::unordered_set<std::string>(
+                rule_tags->begin(), rule_tags->end());
+        }
+
+        // Check if rule tags overlap with field context tags (empty
+        // rule_tags means apply to all)
+        bool should_apply =
+            !rule_tags.has_value() || rule_tags_set.empty();
+        if (!should_apply) {
+            const auto &field_tags = field_ctx->getTags();
+            for (const auto &field_tag : field_tags) {
+                if (rule_tags_set.find(field_tag) !=
+                    rule_tags_set.end()) {
+                    should_apply = true;
+                    break;
+                }
+            }
+        }
+
+        if (should_apply) {
+            auto message_value = makeAvroValue(datum);
+
+            // Get field executor type from the rule
+            auto field_executor_type =
+                ctx.getRule().getType().value_or("");
+
+            // Try to get executor from context's rule registry first,
+            // then global
+            std::shared_ptr<RuleExecutor> executor;
+            if (ctx.getRuleRegistry()) {
+                executor = ctx.getRuleRegistry()->getExecutor(
+                    field_executor_type);
+            }
+            if (!executor) {
+                executor = global_registry::getRuleExecutor(
+                    field_executor_type);
+            }
+
+            if (executor) {
+                auto field_executor =
+                    std::dynamic_pointer_cast<FieldRuleExecutor>(
+                        executor);
+                if (!field_executor) {
+                    throw AvroError("executor " + field_executor_type +
+                                    " is not a field rule executor");
+                }
+
+                auto new_value =
+                    field_executor->transformField(ctx, *message_value);
+                if (new_value &&
+                    new_value->getFormat() == SerdeFormat::Avro) {
+                    return asAvro(*new_value);
+                }
+            }
+        }
+    }
+
+    return datum;
+}
+
+// Whether the node is a confluent.type.Variant record in a field the rule names by tag. A
+// rule with no tags still walks into it, as before.
+bool isTaggedVariant(RuleContext &ctx, const ::avro::NodePtr &node) {
+    if (node->type() != ::avro::AVRO_RECORD ||
+        node->name().fullname() != "confluent.type.Variant") {
+        return false;
+    }
+    auto field_ctx = ctx.currentField();
+    auto rule_tags = ctx.getRule().getTags();
+    if (!field_ctx.has_value() || !rule_tags.has_value()) {
+        return false;
+    }
+    const auto &field_tags = field_ctx->getTags();
+    return std::any_of(rule_tags->begin(), rule_tags->end(), [&](const std::string &tag) {
+        return field_tags.find(tag) != field_tags.end();
+    });
+}
+
 ::avro::GenericDatum transformFields(RuleContext &ctx,
                                      const ::avro::ValidSchema &schema,
                                      const ::avro::GenericDatum &datum) {
@@ -70,6 +164,11 @@ FieldType nodeToFieldType(const ::avro::NodePtr &node);
     const ::avro::NodePtr schema_root = resolveNode(node);
     switch (schema_root->type()) {
         case ::avro::AVRO_RECORD: {
+            // A tagged variant is one value to the field transform, metadata and value
+            // together; CEL_FIELD skips it as a record.
+            if (isTaggedVariant(ctx, schema_root)) {
+                return transformLeaf(ctx, schema_root, datum);
+            }
             auto record = datum.value<::avro::GenericRecord>();
             ::avro::GenericRecord result(schema_root);
 
@@ -158,78 +257,8 @@ FieldType nodeToFieldType(const ::avro::NodePtr &node);
             return ::avro::GenericDatum(schema_root, result);
         }
 
-        default: {
-            // Field-level transformation logic
-            auto field_ctx = ctx.currentField();
-            if (field_ctx.has_value()) {
-                // The field was entered with the type its schema declares,
-                // which for a union field is only Combined. Narrow it to the
-                // type of the branch the value holds, so that a rule on, say, a
-                // ["null","string"] field sees a string.
-                ctx.setCurrentFieldType(nodeToFieldType(schema_root));
-
-                auto rule_tags = ctx.getRule().getTags();
-                std::unordered_set<std::string> rule_tags_set;
-                if (rule_tags.has_value()) {
-                    rule_tags_set = std::unordered_set<std::string>(
-                        rule_tags->begin(), rule_tags->end());
-                }
-
-                // Check if rule tags overlap with field context tags (empty
-                // rule_tags means apply to all)
-                bool should_apply =
-                    !rule_tags.has_value() || rule_tags_set.empty();
-                if (!should_apply) {
-                    const auto &field_tags = field_ctx->getTags();
-                    for (const auto &field_tag : field_tags) {
-                        if (rule_tags_set.find(field_tag) !=
-                            rule_tags_set.end()) {
-                            should_apply = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (should_apply) {
-                    auto message_value = makeAvroValue(datum);
-
-                    // Get field executor type from the rule
-                    auto field_executor_type =
-                        ctx.getRule().getType().value_or("");
-
-                    // Try to get executor from context's rule registry first,
-                    // then global
-                    std::shared_ptr<RuleExecutor> executor;
-                    if (ctx.getRuleRegistry()) {
-                        executor = ctx.getRuleRegistry()->getExecutor(
-                            field_executor_type);
-                    }
-                    if (!executor) {
-                        executor = global_registry::getRuleExecutor(
-                            field_executor_type);
-                    }
-
-                    if (executor) {
-                        auto field_executor =
-                            std::dynamic_pointer_cast<FieldRuleExecutor>(
-                                executor);
-                        if (!field_executor) {
-                            throw AvroError("executor " + field_executor_type +
-                                            " is not a field rule executor");
-                        }
-
-                        auto new_value =
-                            field_executor->transformField(ctx, *message_value);
-                        if (new_value &&
-                            new_value->getFormat() == SerdeFormat::Avro) {
-                            return asAvro(*new_value);
-                        }
-                    }
-                }
-            }
-
-            return datum;
-        }
+        default:
+            return transformLeaf(ctx, schema_root, datum);
     }
 }
 

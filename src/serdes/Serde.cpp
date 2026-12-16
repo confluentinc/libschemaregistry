@@ -347,6 +347,8 @@ std::string FieldContext::typeName() const {
             return "BOOLEAN";
         case FieldType::Null:
             return "NULL";
+        case FieldType::Any:
+            return "ANY";
         default:
             return "UNKNOWN";
     }
